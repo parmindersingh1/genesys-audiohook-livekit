@@ -1,0 +1,15 @@
+{
+    "compilerOptions": {
+      "rootDir": "src",
+      "outDir": "dist",
+      "sourceMap": true,
+  
+      "lib": ["es2020", "dom"],
+      "module": "commonjs",
+      "target": "ES2021",
+  
+      "strict": true,
+      "esModuleInterop": true,
+      "forceConsistentCasingInFileNames": true
+    }
+  }
