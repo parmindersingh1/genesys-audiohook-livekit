@@ -11,6 +11,7 @@ export class SecretService {
 
     static {
         SecretService.secrets.set('ApiKey1', 'Secret1');
+        SecretService.secrets.set('ApiKey2', 'dummy');
     }
 
     getSecretForKey(key: string): Uint8Array {

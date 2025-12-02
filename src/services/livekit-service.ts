@@ -1,225 +1,250 @@
-// livekit-service.ts (full corrected version with data channel audio)
-import EventEmitter from 'events';
-import { getLiveKitConfig } from '../config/livekit-config';
-import AudioConverter from '../utils/audio-converter';
+import EventEmitter from "events";
 import {
   Room,
-  LocalAudioTrack,
-  AudioSource,
-  AudioFrame,
-  TrackSource,
-  TrackPublishOptions,
-  RemoteAudioTrack,
-  Participant,
   RoomEvent,
-  Track
-} from '@livekit/rtc-node';  // Node.js realtime SDK
+  TrackKind,
+  RemoteAudioTrack,
+  AudioStream,
+  AudioFrame,
+  AudioSource,
+  LocalAudioTrack,
+  TrackPublishOptions,
+  TrackSource,
+} from "@livekit/rtc-node";
+import { config } from "dotenv";
+import AudioConverter from "../utils/audio-converter";
+import { getLiveKitConfig } from "../config/livekit-config";
+import { Buffer } from "buffer";
 
-const SAMPLE_RATE = 8000;  // Match Genesys
-const FRAME_DURATION_MS = 20;
-const SAMPLES_PER_FRAME = (SAMPLE_RATE * FRAME_DURATION_MS) / 1000;  // 160 samples
-const AUDIO_QUEUE_MAX = 5;  // ~100ms buffer
+config();
+
+const CHANNELS = 1;
+
+// Genesys / telephony side
+const LIVEKIT_SAMPLE_RATE = Number(process.env.LIVEKIT_SAMPLE_RATE || 16000);
+const GENESYS_SAMPLE_RATE = Number(process.env.GENESYS_SAMPLE_RATE || 8000);
+const GENESYS_FRAME_MS = 20;
+const GENESYS_SAMPLES_PER_FRAME = Math.floor(
+  (GENESYS_SAMPLE_RATE * GENESYS_FRAME_MS) / 1000
+); // 160 @ 8k
+const BYTES_PER_SAMPLE = 2;
+const GENESYS_BYTES_PER_FRAME =
+  GENESYS_SAMPLES_PER_FRAME * CHANNELS * BYTES_PER_SAMPLE;
+
+// "pcm16" or "pcmu" (if your Genesys stream is actually G.711 μ-law)
+const GENESYS_ENCODING =
+  (process.env.GENESYS_ENCODING || "pcm16").toLowerCase();
 
 export class LiveKitService extends EventEmitter {
   private room: Room | null = null;
-  private localAudioTrack: LocalAudioTrack | null = null;
-  private audioSource: AudioSource | null = null;
   private isConnected = false;
-  private userPhoneNumber: string;
+  private activeTrackSid: string | null = null;
+
+  private config: any = null;
   private roomName: string;
-  private config: any;
 
-  // Audio queues (for data channel sending)
-  private userAudioQueue: Uint8Array[] = [];
-  private agentAudioQueue: Uint8Array[] = [];
-  private audioInterval: NodeJS.Timeout | null = null;
+  private audioSource: AudioSource | null = null;
+  private localAudioTrack: LocalAudioTrack | null = null;
 
-  constructor(phoneNumber: string) {
+  // Rolling buffer for Genesys → LiveKit uplink
+  private uplinkPartialBuffer: Buffer = Buffer.alloc(0);
+
+  // Rolling buffer for agent → Genesys downlink (you already had this)
+  private agentResampleBuffer: Int16Array = new Int16Array(0);
+
+  constructor(private readonly mobileNumber: string) {
     super();
     this.config = getLiveKitConfig();
-    this.userPhoneNumber = phoneNumber;
-    this.roomName = `${this.config.roomPrefix}_${Date.now()}_${phoneNumber.replace(/[^0-9]/g, '')}`;
+    this.roomName = `${Date.now()}_${mobileNumber.replace(/[^0-9]/g, "")}`;
   }
 
+  // -------- TOKEN (via your API) --------
   private async generateAccessToken(): Promise<string> {
-    // Your existing token method (unchanged)
     try {
       const response = await fetch(this.config.tokenApiUrl, {
-        method: 'POST',
+        method: "POST",
         headers: {
-          'accept': 'application/json, text/plain, */*',
-          'content-type': 'application/json',
+          accept: "application/json, text/plain, */*",
+          "content-type": "application/json",
         },
         body: JSON.stringify({
-          identity: this.userPhoneNumber,
+          identity: this.mobileNumber,
           metadata: {
             email: this.config.email,
-            mobile_number: this.userPhoneNumber,
+            mobile_number: this.mobileNumber,
             stt: "Self-Hosted",
-            llm: "Self-Hosted", 
+            llm: "Self-Hosted",
             tts: "Self-Hosted",
-            orgId: this.config.orgId
-          }
-        })
+            orgId: this.config.orgId,
+          },
+        }),
       });
 
       if (!response.ok) {
-        throw new Error(`Token API request failed: ${response.status} ${response.statusText}`);
+        throw new Error(
+          `Token API request failed: ${response.status} ${response.statusText}`
+        );
       }
 
       const data = await response.json();
       if (!data.token) {
-        throw new Error('No token received from API');
+        throw new Error("No token received from API");
       }
       return data.token;
     } catch (error: any) {
-      console.error('Error generating access token:', error);
+      console.error("Error generating access token:", error);
       throw new Error(`Failed to generate access token: ${error.message}`);
     }
   }
 
+  // -------- CONNECT --------
   async connect(): Promise<void> {
-    if (this.isConnected) throw new Error('Already connected');
+    if (this.isConnected) return;
 
-    try {
-      const token = await this.generateAccessToken();
-      this.room = new Room();  // No args
-      this.setupEventListeners();
+    console.log("🔑 Joining LiveKit room:", this.roomName);
 
-      await this.room.connect(this.config.wsUrl, token);  // No connect options
-      this.isConnected = true;
+    const jwt = await this.generateAccessToken();
+    this.room = new Room();
+    this.setupEvents();
 
-      // Optional: Setup local track if needed for other features (e.g., metadata)
-      await this.createCustomLocalAudioTrack();  // Silent track for presence
-      this.startAudioProcessing();
-
-      this.emit('connected');
-      console.log('Connected to LiveKit with data channel audio bridge');
-    } catch (error) {
-      this.emit('error', error);
-      throw error;
-    }
-  }
-
-  private setupEventListeners(): void {
-    if (!this.room) return;
-
-    this.room.on(RoomEvent.Connected, () => this.emit('call_started'));
-    this.room.on(RoomEvent.Disconnected, () => {
-      this.isConnected = false;
-      this.stopAudioProcessing();
-      this.emit('disconnected');
+    await this.room.connect(this.config.wsUrl!, jwt, {
+      autoSubscribe: true,
+      dynacast: true,
     });
 
-    // Optional: Listen for remote tracks (for metadata/events, but audio via data)
-    this.room.on(RoomEvent.TrackSubscribed, (track: Track, publication, participant: Participant) => {
-      if (track.kind === 'audio' && participant?.identity !== this.userPhoneNumber) {
-        console.log('Agent audio track subscribed (using data channel for frames)');
-      }
-    });
+    // Create & publish Genesys mic track to LiveKit
+    this.audioSource = new AudioSource(LIVEKIT_SAMPLE_RATE, CHANNELS);
 
-    // Handle data messages (audio + transcripts)
-    this.room.on(RoomEvent.DataReceived, (payload: Uint8Array, participant: Participant | undefined) => {
-      const message = JSON.parse(new TextDecoder().decode(payload));
-      this.handleDataMessage(message, participant);
-    });
-  }
-
-  // Create silent local track for room presence (optional; remove if not needed)
-  private async createCustomLocalAudioTrack(): Promise<void> {
-    if (!this.room) return;
-
-    // Create silent AudioSource
-    this.audioSource = new AudioSource(SAMPLE_RATE, 1);  // 8kHz, mono
-
-    // Create LocalAudioTrack from source (fixed: static method, 2 args)
-    this.localAudioTrack = LocalAudioTrack.createAudioTrack('genesys-bridge', this.audioSource);
-
-    // Publish with options (set source here)
-    const options = new TrackPublishOptions();
-    options.source = TrackSource.SOURCE_MICROPHONE;
-    await this.room?.localParticipant?.publishTrack(this.localAudioTrack, options);
-
-    console.log('Silent local audio track published for presence');
-  }
-
-  // Inject Genesys audio (PCMU → PCM16 → data message)
-  sendUserAudio(pcmuBuffer: Uint8Array): void {
-    if (!this.isConnected || this.userAudioQueue.length >= AUDIO_QUEUE_MAX) return;
-    this.userAudioQueue.push(pcmuBuffer);
-  }
-
-  private processUserAudioQueue(): void {
-    if (this.userAudioQueue.length === 0 || !this.isConnected) return;
-
-    const pcmuChunk = this.userAudioQueue.shift()!;
-    const pcm16Chunk = AudioConverter.convertPcmuToPcm16(pcmuChunk);  // To PCM16
-
-    // Create AudioFrame for validation (optional; can skip if not using source)
-    const frame = new AudioFrame(
-      new Int16Array(pcm16Chunk.buffer),  // data
-      SAMPLE_RATE,  // sampleRate
-      1,  // numChannels
-      SAMPLES_PER_FRAME  // samplesPerChannel
+    this.localAudioTrack = LocalAudioTrack.createAudioTrack(
+      "genesys-mic",
+      this.audioSource
     );
 
-    // Send as data message (agent processes PCM16)
-    this.sendDataMessage({
-      type: 'audio_data',
-      data: Array.from(pcm16Chunk),  // Array for JSON
-      sampleRate: SAMPLE_RATE,
-      format: 'pcm16'
+    const options = new TrackPublishOptions();
+    options.source = TrackSource.SOURCE_MICROPHONE;
+
+    await this.room.localParticipant?.publishTrack(
+      this.localAudioTrack,
+      options
+    );
+
+    console.log(
+      "🎙 Local Genesys microphone track published @",
+      GENESYS_SAMPLE_RATE,
+      "Hz"
+    );
+
+    this.isConnected = true;
+    this.emit("connected");
+  }
+
+  // -------- RECEIVE AUDIO FROM AGENT (LiveKit → Genesys) --------
+  private setupEvents(): void {
+    if (!this.room) return;
+
+    this.room.on(RoomEvent.Disconnected, () => {
+      this.isConnected = false;
+      this.emit("disconnected");
     });
 
-    console.log('Sent user audio data via channel:', frame.samplesPerChannel, 'samples');
+    this.room.on(
+      RoomEvent.TrackSubscribed,
+      async (track, publication, participant) => {
+        console.log("subscribed to track", track.sid, participant.identity);
+
+        if (track.kind !== TrackKind.KIND_AUDIO) return;
+
+        const stream = new AudioStream(track as RemoteAudioTrack);
+        if (!track.sid) return;
+        this.activeTrackSid = track.sid;
+
+        console.log("🎧 Agent audio stream started");
+
+        try {
+          for await (const frame of stream as AsyncIterable<AudioFrame>) {
+            if (!this.activeTrackSid) return;
+
+            const inputRate = frame.sampleRate; // 8k / 16k / 24k / 48k
+            const inputPcm = frame.data; // Int16Array
+
+            let resampled8k: Int16Array;
+
+            if (inputRate === 48000) {
+              resampled8k = AudioConverter.resample48kTo8k(inputPcm);
+            } else if (inputRate === 24000) {
+              resampled8k = AudioConverter.resample24kTo8k(inputPcm);
+            } else if (inputRate === 16000) {
+              resampled8k = AudioConverter.resample16kTo8k(inputPcm);
+            } else if (inputRate === 8000) {
+              resampled8k = inputPcm;
+            } else {
+              console.warn("⚠️ Unsupported sample rate:", inputRate);
+              continue;
+            }
+
+            this.agentResampleBuffer = AudioConverter.concatInt16(
+              this.agentResampleBuffer,
+              resampled8k
+            );
+
+            while (
+              this.agentResampleBuffer.length >= GENESYS_SAMPLES_PER_FRAME
+            ) {
+              const frame160 = this.agentResampleBuffer.slice(
+                0,
+                GENESYS_SAMPLES_PER_FRAME
+              );
+              this.agentResampleBuffer =
+                this.agentResampleBuffer.slice(GENESYS_SAMPLES_PER_FRAME);
+
+              const pcmBytes = new Uint8Array(frame160.buffer);
+
+              const pcm16 = new Int16Array(frame160.buffer);
+              const pcmu = AudioConverter.convertPcm16ToPcmu(pcm16);
+
+              this.emit("audio", pcmu); // → Session → Genesys
+            }
+          }
+        } catch (err) {
+          console.error("Audio stream error:", err);
+        }
+      }
+    );
   }
 
-  // Handle agent audio from data channel
-  private handleDataMessage(message: any, participant?: Participant): void {
-    switch (message.type) {
-      case 'audio_data':
-        // Convert agent PCM16 → PCMU for Genesys
-        const pcm16Chunk = new Uint8Array(message.data);
-        const pcmuChunk = AudioConverter.convertPcm16ToPcmu(pcm16Chunk);
-        this.agentAudioQueue.push(pcmuChunk);
-        this.emit('agent_audio', pcmuChunk);  // Forward to Session
-        console.log('Received agent audio data via channel:', pcm16Chunk.length, 'bytes');
-        break;
-      case 'transcript':
-        this.emit('transcript', { text: message.text, isFinal: message.isFinal, role: 'agent' });
-        break;
-      case 'agent_response':
-        this.emit('agent_response', message);
-        break;
-      case 'dtmf_digits':
-        this.emit('dtmf', message.digits);
-        break;
-    }
+  // -------- SEND AUDIO TO LIVEKIT (Genesys → Agent) --------
+  // data = audio from Genesys (usually PCM16 8k, 20ms = 320 bytes)
+  sendUserAudio(pcmuData: Uint8Array) {
+    if (!this.audioSource || !this.isConnected) return;
+
+    // ✅ PCMU → PCM16 @ 8k
+    const pcm16_8k = AudioConverter.convertPcmuToPcm16(pcmuData);
+
+    // ✅ UPSAMPLE 8k → 16k BEFORE LiveKit
+    const pcm16_16k = AudioConverter.resample8kTo16k(pcm16_8k);
+
+    const frame = new AudioFrame(
+      new Int16Array(pcm16_16k.buffer),
+      16000,                    // ✅ SEND 16k TO LIVEKIT
+      1,
+      pcm16_16k.length / 2
+    );
+
+    this.audioSource.captureFrame(frame);
   }
 
-  // Send data message (used for audio + events)
-  async sendDataMessage(message: any): Promise<void> {
-    if (!this.room?.localParticipant) return;
-    const data = new TextEncoder().encode(JSON.stringify(message));
-    await this.room.localParticipant.publishData(data, { reliable: true });  // Reliable for audio
-  }
-
-  private startAudioProcessing(): void {
-    this.audioInterval = setInterval(() => this.processUserAudioQueue(), FRAME_DURATION_MS);
-  }
-
-  private stopAudioProcessing(): void {
-    if (this.audioInterval) clearInterval(this.audioInterval);
-    this.userAudioQueue = [];
-    this.agentAudioQueue = [];
-  }
-
+  // -------- DISCONNECT --------
   disconnect(): void {
-    this.stopAudioProcessing();
     this.room?.disconnect();
+    this.room = null;
+    this.activeTrackSid = null;
     this.isConnected = false;
-    this.emit('disconnected');
+    this.emit("disconnected");
   }
 
-  getConnectionStatus(): boolean { return this.isConnected; }
+  getConnectionStatus(): boolean {
+    return this.isConnected;
+  }
+
+  sendMessage(_data: any) { }
 }

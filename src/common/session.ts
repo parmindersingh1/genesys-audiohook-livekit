@@ -74,10 +74,10 @@ export class Session {
   // Rate limiting properties
   private audioBuffer: Uint8Array[] = [];
   private audioBufferSize: number = 0;
-  private readonly maxAudioBufferSize: number = 16000; // 2 seconds at 8kHz
   private audioSendInterval: NodeJS.Timeout | null = null;
-  private readonly audioSendRate: number = 100; // Send every 100ms
-  
+  // private readonly maxAudioBufferSize: number = 16000; // 2 seconds at 8kHz
+  // private readonly audioSendRate: number = 100; // Send every 100ms
+
   // Transcript rate limiting
   private lastTranscriptSent: number = 0;
   private readonly transcriptMinInterval: number = 50; // Minimum 50ms between transcripts
@@ -95,7 +95,21 @@ export class Session {
   private readonly messageInterval: number = 20; // 20ms between messages
   
   // Audio chunk size control
-  private readonly audioChunkSize: number = 1600; // 200ms chunks at 8kHz
+  // private readonly audioChunkSize: number = 1600; // 200ms chunks at 8kHz
+
+
+  // private readonly audioChunkSize: number = 320; // exactly 20ms frame
+  // private readonly audioSendRate: number = 20; 
+
+
+    // ✅ 2 seconds max buffer
+  private readonly maxAudioBufferSize = 16000;
+
+  // ✅ Send every 100ms (10 messages/sec → safe for Genesys)
+  private readonly audioSendRate = 100;
+
+  // ✅ 1600 bytes = 200ms of audio (safe)
+  private readonly audioChunkSize = 1600;
 
   constructor(
     ws: WebSocket, 
@@ -257,87 +271,98 @@ export class Session {
     this.ws.send(JSON.stringify(message));
   }
 
-  // Buffered audio sending with rate limiting
-  sendAudio(bytes: Uint8Array) {
-    if (this.closed) {
-      return;
-    }
+  
 
-    // Add to buffer
+  // sendAudio(bytes: Uint8Array) {
+  //   if (this.closed) return;
+
+  //   // LiveKitService already sends exactly 320-byte 20ms frames.
+  //   // Just forward them directly to Genesys.
+  //   console.log(`Sending ${bytes.length} binary bytes (single frame).`);
+
+  //   if (this.ws.readyState === WebSocket.OPEN) {
+  //     this.ws.send(bytes, { binary: true });
+  //   }
+  // }
+
+   sendAudio(bytes: Uint8Array) {
+    if (this.closed) return;
+
+    // ✅ Buffer 20ms frames from LiveKit
     this.audioBuffer.push(bytes);
     this.audioBufferSize += bytes.length;
 
-    // Start interval if not already running
+    // ✅ Start sender loop once
     if (!this.audioSendInterval) {
       this.audioSendInterval = setInterval(() => {
         this.flushAudioBuffer();
       }, this.audioSendRate);
     }
 
-    // If buffer is too large, flush immediately
+    // ✅ Emergency flush if buffer grows too large
     if (this.audioBufferSize >= this.maxAudioBufferSize) {
       this.flushAudioBuffer();
     }
   }
 
-  flushAudioBuffer() {
-    if (this.audioBuffer.length === 0 || this.closed) {
+  private flushAudioBuffer() {
+    if (this.audioBuffer.length === 0 || this.closed) return;
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+
+    // ✅ Backpressure protection
+    if (this.ws.bufferedAmount > 512 * 1024) {
+      console.warn("⚠️ WS backpressure, dropping audio");
+      this.audioBuffer = [];
+      this.audioBufferSize = 0;
       return;
     }
 
-    // Combine all buffered audio
     const totalSize = this.audioBufferSize;
-    const combinedBuffer = new Uint8Array(totalSize);
-    let offset = 0;
+    const combined = new Uint8Array(totalSize);
 
-    for (const buffer of this.audioBuffer) {
-      combinedBuffer.set(buffer, offset);
-      offset += buffer.length;
+    let offset = 0;
+    for (const buf of this.audioBuffer) {
+      combined.set(buf, offset);
+      offset += buf.length;
     }
 
-    // Clear buffer
     this.audioBuffer = [];
     this.audioBufferSize = 0;
 
-    // Send in chunks
-    this.sendAudioChunked(combinedBuffer);
+    this.sendAudioChunked(combined);
   }
 
-  sendAudioChunked(bytes: Uint8Array) {
+  private sendAudioChunked(bytes: Uint8Array) {
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+
     if (bytes.length <= this.audioChunkSize) {
-      console.log(`Sending ${bytes.length} binary bytes in 1 message.`);
-      if (this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(bytes, { binary: true });
-      }
-    } else {
-      let currentPosition = 0;
-      const sendNextChunk = () => {
-        if (currentPosition >= bytes.length || this.closed) {
-          return;
-        }
-
-        const endPosition = Math.min(currentPosition + this.audioChunkSize, bytes.length);
-        const sendBytes = bytes.slice(currentPosition, endPosition);
-
-        console.log(`Sending ${sendBytes.length} binary bytes in chunked message.`);
-        
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(sendBytes, { binary: true });
-        }
-        
-        currentPosition = endPosition;
-
-        // Schedule next chunk
-        if (currentPosition < bytes.length) {
-          setTimeout(sendNextChunk, 10); // 10ms delay between chunks
-        }
-      };
-
-      sendNextChunk();
+      console.log(`✅ Sending ${bytes.length} bytes`);
+      this.ws.send(bytes, { binary: true });
+      return;
     }
+
+    let pos = 0;
+    const sendNext = () => {
+      if (pos >= bytes.length || this.closed) return;
+
+      const end = Math.min(pos + this.audioChunkSize, bytes.length);
+      const chunk = bytes.slice(pos, end);
+
+      console.log(`✅ Sending ${chunk.length} bytes`);
+      this.ws.send(chunk, { binary: true });
+
+      pos = end;
+      if (pos < bytes.length) {
+        setTimeout(sendNext, 10); // smooth pacing
+      }
+    };
+
+    sendNext();
   }
+
 
   // Rate-limited transcript sending
+
   sendTranscription(transcript: string, confidence: number, isFinal: boolean, role?: string) {
     const now = Date.now();
     
