@@ -55,7 +55,11 @@ export class OpenMessageHandler implements MessageHandler {
                 }
 
                 if (selectedMedia) {
-                    const response: ServerMessage = session.createMessage('opened', {
+                    // const response: ServerMessage = session.createMessage('opened', {
+                    //     media: [selectedMedia]
+                    // });
+
+                    const response: any = session.createMessage('opened', {
                         media: [selectedMedia]
                     });
 

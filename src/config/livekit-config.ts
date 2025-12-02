@@ -5,6 +5,7 @@ export interface LiveKitConfig {
   participantName: string;
   orgId: string;
   email: string;
+  roomName?: string;
 }
 
 export const getLiveKitConfig = (): LiveKitConfig => {
@@ -12,6 +13,7 @@ export const getLiveKitConfig = (): LiveKitConfig => {
   const wsUrl = process.env.LIVEKIT_WS_URL;
   const orgId = process.env.LIVEKIT_ORG_ID;
   const email = process.env.LIVEKIT_EMAIL;
+  const roomName = process.env.LIVEKIT_ROOM_NAME;
 
   if (!tokenApiUrl || !wsUrl || !orgId || !email) {
     throw new Error('LiveKit configuration missing. Please set LIVEKIT_TOKEN_API_URL, LIVEKIT_WS_URL, LIVEKIT_ORG_ID, and LIVEKIT_EMAIL');
@@ -23,6 +25,7 @@ export const getLiveKitConfig = (): LiveKitConfig => {
     roomPrefix: process.env.LIVEKIT_ROOM_PREFIX || 'audiohook_',
     participantName: process.env.LIVEKIT_PARTICIPANT_NAME || 'genesys_caller',
     orgId,
-    email
+    email,
+    roomName
   };
 };

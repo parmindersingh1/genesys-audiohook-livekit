@@ -229,7 +229,13 @@ export class Session {
     }
 
     // Ensure the message is a valid ClientMessage before passing
-    const clientMessage: ClientMessage = {
+    // const clientMessage: ClientMessage = {
+    //   ...message,
+    //   version: message.version || "2",
+    //   parameters: message.parameters || {},
+    // };
+
+     const clientMessage: any = {
       ...message,
       version: message.version || "2",
       parameters: message.parameters || {},

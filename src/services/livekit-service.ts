@@ -47,7 +47,10 @@ export class LiveKitService extends EventEmitter {
   private agentResampleBuffer: Int16Array = new Int16Array(0);
 
   // Genesys → LiveKit (uplink) PCM16 buffer at LIVEKIT_PUBLISH_RATE
-  private uplinkPcm16Buffer: Buffer = Buffer.alloc(0);
+  // private uplinkPcm16Buffer: Buffer = Buffer.alloc(0);
+  private uplinkPcm16Buffer: Int16Array = new Int16Array(0);
+
+  private readonly MAX_UPLINK_BUFFER_SIZE = 5 * LIVEKIT_BYTES_PER_FRAME;
 
   constructor(private readonly mobileNumber: string) {
     super();
@@ -55,6 +58,7 @@ export class LiveKitService extends EventEmitter {
     this.roomName = `${Date.now()}_${mobileNumber.replace(/[^0-9]/g, "")}`;
   }
 
+  // ---------- CLOUD TOKEN ----------
   private async createToken() {
     const token = new AccessToken(
       process.env.LIVEKIT_API_KEY,
@@ -63,7 +67,7 @@ export class LiveKitService extends EventEmitter {
     );
 
     token.addGrant({
-      room: "playground-rTUO-pwrZ",
+      room: this.config.roomName,
       roomJoin: true,
       canSubscribe: true,
       canPublish: true,
@@ -72,7 +76,6 @@ export class LiveKitService extends EventEmitter {
 
     return token.toJwt();
   }
-
 
   // ---------- TOKEN ----------
   private async generateAccessToken(): Promise<string> {
@@ -112,10 +115,10 @@ export class LiveKitService extends EventEmitter {
   async connect(): Promise<void> {
     if (this.isConnected) return;
 
-    console.log("🔑 Joining LiveKit room: playground-rTUO-pwrZ", process.env.LIVEKIT_ROOM);
+    console.log("🔑 Joining LiveKit room: playground-rTUO-pwrZ");
 
-    const jwt = await this.createToken();
-    // const jwt = await this.generateAccessToken();
+    // const jwt = await this.createToken();
+    const jwt = await this.generateAccessToken();
     this.room = new Room();
     this.setupEvents();
 
@@ -231,92 +234,46 @@ export class LiveKitService extends EventEmitter {
   }
 
   // ---------- GENESYS (PCMU 8k) → LIVEKIT (PCM16 @ 16k) ----------
-  sendUserAudio(pcmuData: Uint8Array) {
-    if (!this.audioSource || !this.isConnected) return;
+ sendUserAudio(pcmuData: Uint8Array) {
+  if (!this.audioSource || !this.isConnected) return;
 
-    // ✅ PCMU → PCM16 @ 8k (Uint8Array little-endian)
-    const pcm16_8k = AudioConverter.convertPcmuToPcm16(pcmuData);
+  // 1) PCMU → PCM16 @ 8k
+  const pcm16_8k = AudioConverter.convertPcmuToPcm16(pcmuData); // Int16Array length = 160
 
-    let pcm16_for_livekit: Buffer;
+  // 2) Append to uplink buffer
+  this.uplinkPcm16Buffer = AudioConverter.concatInt16(
+    this.uplinkPcm16Buffer,
+    pcm16_8k
+  );
 
-    if (LIVEKIT_PUBLISH_RATE === 8000) {
-      pcm16_for_livekit = Buffer.from(
-        pcm16_8k.buffer,
-        pcm16_8k.byteOffset,
-        pcm16_8k.byteLength
-      );
-    }
-    else if (LIVEKIT_PUBLISH_RATE === 16000) {
-      // ✅ SAFE 8k → 16k UPSAMPLE
-      const inSamples = pcm16_8k.length / 2;
-      const out = Buffer.alloc(inSamples * 4); // 2× samples
+  // 3) While we have at least one 20ms frame (160 samples @ 8k) → send to LiveKit
+  while (this.uplinkPcm16Buffer.length >= GENESYS_SAMPLES_PER_FRAME) {
+    const frameSamples = this.uplinkPcm16Buffer.slice(0, GENESYS_SAMPLES_PER_FRAME);
+    this.uplinkPcm16Buffer = this.uplinkPcm16Buffer.slice(GENESYS_SAMPLES_PER_FRAME);
 
-      let inOffset = 0;
-      let outOffset = 0;
+    const frame = new AudioFrame(
+      frameSamples,                 // Int16Array
+      GENESYS_SAMPLE_RATE,          // 8000
+      CHANNELS,                     // 1
+      GENESYS_SAMPLES_PER_FRAME     // 160
+    );
 
-      for (let i = 0; i < inSamples; i++) {
-        // ✅ SIGNED INT16 FIX
-        const sample =
-          (pcm16_8k[inOffset] |
-            (pcm16_8k[inOffset + 1] << 8)) << 16 >> 16;
-
-        inOffset += 2;
-
-        // duplicate sample
-        out.writeInt16LE(sample, outOffset);
-        out.writeInt16LE(sample, outOffset + 2);
-
-        outOffset += 4;
-      }
-
-      pcm16_for_livekit = out;
-    }
-    else {
-      console.warn("Unsupported LIVEKIT_PUBLISH_RATE, using 8k passthrough");
-      pcm16_for_livekit = Buffer.from(
-        pcm16_8k.buffer,
-        pcm16_8k.byteOffset,
-        pcm16_8k.byteLength
-      );
-    }
-
-    // ✅ FRAME AND PUSH TO LIVEKIT (LIKE WAV EXAMPLE)
-    this.uplinkPcm16Buffer = Buffer.concat([
-      this.uplinkPcm16Buffer,
-      pcm16_for_livekit,
-    ]);
-
-    while (this.uplinkPcm16Buffer.length >= LIVEKIT_BYTES_PER_FRAME) {
-      const frameBuf = this.uplinkPcm16Buffer.subarray(
-        0,
-        LIVEKIT_BYTES_PER_FRAME
-      );
-
-      this.uplinkPcm16Buffer = this.uplinkPcm16Buffer.subarray(
-        LIVEKIT_BYTES_PER_FRAME
-      );
-
-      const samples = LIVEKIT_SAMPLES_PER_FRAME;
-      const int16 = new Int16Array(samples);
-
-      for (let i = 0; i < samples; i++) {
-        int16[i] = frameBuf.readInt16LE(i * 2);
-      }
-
-      const frame = new AudioFrame(
-        int16,
-        LIVEKIT_PUBLISH_RATE,
-        1,
-        samples
-      );
-
-      this.audioSource.captureFrame(frame);
-    }
+    this.audioSource.captureFrame(frame);
   }
+}
+
+
 
 
   // ---------- DISCONNECT ----------
-  disconnect(): void {
+  async disconnect(): Promise<void> {  // Make async
+    if (this.localAudioTrack) {
+      await this.localAudioTrack.close();  // Explicitly deallocate source/track (matches example)
+      this.localAudioTrack = null;
+    }
+    this.audioSource = null;
+    // this.uplinkPcm16Buffer = Buffer.alloc(0);  // Clear buffer
+    this.uplinkPcm16Buffer = new Int16Array(0);  // Clear buffer
     this.room?.disconnect();
     this.room = null;
     this.activeTrackSid = null;
