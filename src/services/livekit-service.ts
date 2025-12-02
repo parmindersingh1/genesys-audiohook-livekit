@@ -177,7 +177,7 @@ export class LiveKitService extends EventEmitter {
         console.log("🎧 Agent audio stream started");
 
         try {
-          for await (const frame of stream as AsyncIterable<AudioFrame>) {
+          for await (const frame of stream as unknown as AsyncIterable<AudioFrame>) {
             if (!this.activeTrackSid) return;
 
             const inputRate = frame.sampleRate;

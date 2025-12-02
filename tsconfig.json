@@ -1,15 +1,18 @@
 {
-    "compilerOptions": {
-      "rootDir": "src",
-      "outDir": "dist",
-      "sourceMap": true,
-  
-      "lib": ["es2020", "dom"],
-      "module": "commonjs",
-      "target": "ES2021",
-  
-      "strict": true,
-      "esModuleInterop": true,
-      "forceConsistentCasingInFileNames": true
-    }
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "sourceMap": true,
+
+    "lib": ["es2020", "dom"],
+    "module": "commonjs",
+    "target": "ES2021",
+
+    "noEmitOnError": false,
+    "skipLibCheck": true,
+
+    "strict": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true
   }
+}
